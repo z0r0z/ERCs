@@ -704,3 +704,135 @@ contract PQRecoveryRegistryDelegationTest is Test {
         assertEq(uint256(vm.load(address(reg), spentKey)), 1);
     }
 }
+
+/// The values in the Test Cases section of the ERC, checked against this contract at the registry address on chain 1.
+contract PQRecoveryRegistryTestCasesTest is Test {
+    address constant REGISTRY = 0x0000000000002128fD14004c9f5EA831e93f2022;
+    address constant ONE = address(1);
+    address constant SIGNER = 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266;
+    PQRecoveryRegistry reg;
+
+    function setUp() public {
+        vm.chainId(1);
+        deployCodeTo("PQRecoveryRegistry.sol:PQRecoveryRegistry", REGISTRY);
+        reg = PQRecoveryRegistry(REGISTRY);
+    }
+
+    function test_testCases_hashes() public view {
+        assertEq(reg.ROTATION_TAG(), 0x5b9acc0dcd36a62b367ebaad5855bca5dce6feecca208aaa41d631d79ccdd0ef);
+        assertEq(reg.SEAL_TAG(), 0xceab92070aa4aa79d2d6cd2b5a28e03c653dd3a4f8ab777f40f64e590ed5832d);
+        bytes32 c = reg.commitmentOf(0x01, hex"aabbccdd");
+        assertEq(c, 0xb22c9c1b6aa397011057df77b9353dcf86a8f3ea68a1c71e5070ed941a08fdcf);
+        bytes32 s = bytes32(uint256(0x1111111111111111111111111111111111111111111111111111111111111111));
+        bytes32 n = bytes32(uint256(0x2222222222222222222222222222222222222222222222222222222222222222));
+        assertEq(reg.rotationHashOf(ONE, s), 0xbba4c63cd84a5354ae49b8b8d6e18ba1e41da24df60005bbb1bfa88eeb6f9c79);
+        assertEq(reg.sealOf(ONE, 0x02, c, n, s), 0x4ec1740b4c43a1b041681baafd88e84a7f5fefb324570951eca4e212e2241395);
+    }
+
+    function test_testCases_eip712() public {
+        bytes32 c = bytes32(uint256(1));
+        bytes32 r = bytes32(uint256(2));
+        uint256 deadline = 2000000000;
+        assertEq(reg.REGISTER_TYPEHASH(), 0x0b251b8887f01cc6746b8f5a50915a84f5cb395b598df16dc5daff7fdaed7da5);
+        bytes32 structHash = keccak256(abi.encode(reg.REGISTER_TYPEHASH(), SIGNER, uint8(1), c, r, deadline));
+        assertEq(structHash, 0x4b253fb8aac44c79955fafdf033cd27065cbd02cd866efc1d7f7c1a9a9934959);
+        assertEq(reg.domainSeparator(), 0x18c84868eac47095eada2832323122d01a7103495ccd2e6c63e790efdb9a3a79);
+        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", reg.domainSeparator(), structHash));
+        assertEq(digest, 0xff5bb7601a3a9bc72f1b9e2878d609c56c14c344d0ea19757a328c5312c75aa5);
+        (uint8 v, bytes32 sr, bytes32 ss) = vm.sign(0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80, digest);
+        bytes memory sig = abi.encodePacked(sr, ss, v);
+        assertEq(sig, hex"c52f4dbd4ac91bb1fdfeb2c8e67c4a00e4878fe2b598e28370a4524ebd0c61d415bfd0024f1cf43775d0b598b710daa2c5af753b201d12bb4d8941581650de061c");
+        // The signature is accepted while the deadline is less than MAX_SIGNATURE_LIFETIME away.
+        vm.warp(deadline - reg.MAX_SIGNATURE_LIFETIME() + 1);
+        reg.registerFor(SIGNER, 1, c, r, deadline, sig);
+        PQRecoveryRegistry.Entry memory e = reg.entryOf(SIGNER);
+        assertEq(e.commitment, c);
+        assertTrue(e.keyAuthorized);
+    }
+
+    function test_testCases_seed() public view {
+        bytes32 E = 0x68a79eaca2324873eacc50cb9c6eca8cc68ea5d936f98787c60c7ebc74e6ce7c;
+        bytes32 seed = keccak256(abi.encode(keccak256("PQRecoveryRegistry/ml-dsa-44/v1"), E, SIGNER));
+        assertEq(seed, 0x19da5e0c82c56f078bec4692824571e5aff83851a5b6d4b32485bfebcb55de04);
+        bytes memory pk = _pk();
+        assertEq(pk.length, 1312);
+        assertEq(sha256(pk), 0x684431a8574eedb0808095a1783caa1c44a6b4db41aa466a55a3ac43302995a8);
+        assertEq(reg.commitmentOf(0xD1, pk), 0xc251c642014d96a4e928a3df1daa6fe84bb3809946e8356133303f16876a270e);
+        bytes32 s0 = _secret(E, 0);
+        assertEq(s0, 0x65dc925a47735651a83ecad741612d4dee4988489c8588047191bc695fcd4558);
+        assertEq(reg.rotationHashOf(SIGNER, s0), 0x2806ebe5525632616a296ea98737df76ed1e1a0bdcef0b3fa71fb6b7d49a3c4e);
+    }
+
+    /// The first rotation from the seed: register, a dispute, seal, wait, rotate, then read the layout from state.
+    function test_testCases_firstRotationAndLayout() public {
+        bytes32 E = 0x68a79eaca2324873eacc50cb9c6eca8cc68ea5d936f98787c60c7ebc74e6ce7c;
+        bytes32 c = 0xc251c642014d96a4e928a3df1daa6fe84bb3809946e8356133303f16876a270e;
+        bytes32 s0 = _secret(E, 0);
+        bytes32 s1 = _secret(E, 1);
+        assertEq(s1, 0xd2419c480265eed7cf8881ee8500424306610bf8a16c89d7eb6d139618a78c17);
+        bytes32 r0 = reg.rotationHashOf(SIGNER, s0);
+        bytes32 r1 = reg.rotationHashOf(SIGNER, s1);
+        assertEq(r1, 0xaa1bafdcf09d7703700861da6ea4cffa2cb4ad235e4770a66689e41752201dd0);
+
+        vm.warp(1800000000);
+        vm.prank(SIGNER, SIGNER);
+        reg.register(0xD1, c, r0);
+        vm.warp(1800000100);
+        vm.prank(SIGNER, SIGNER);
+        reg.register(0xD1, bytes32(uint256(0xbad)), r0);
+
+        bytes32 sh = reg.sealOf(SIGNER, 0xD1, c, r1, s0);
+        assertEq(sh, 0x037de2eb6fb397f4b40cedf7b37a59531632bbf10416e21492b852a02bde0fcb);
+        reg.seal(sh);
+        vm.warp(1800000100 + reg.ROTATION_DELAY());
+        reg.rotate(SIGNER, 0xD1, c, r1, s0);
+
+        bytes32 base = keccak256(abi.encode(SIGNER, uint256(0)));
+        assertEq(base, 0x723077b8a1b173adc35e5f0e7e3662fd1208212cb629f9c128551ea7168da722);
+        assertEq(vm.load(REGISTRY, base), c);
+        assertEq(vm.load(REGISTRY, bytes32(uint256(base) + 1)), r1);
+        assertEq(vm.load(REGISTRY, bytes32(uint256(base) + 2)), 0x0000000000006b49d26401d100000001000000006b530ce4000000006b49d200);
+        bytes32 sealSlot = keccak256(abi.encode(sh, uint256(1)));
+        assertEq(sealSlot, 0xaf830b9c01b2a3f0aa6b5b71d80350047c5b29a0aeca999bfbcc13ddb4191260);
+        assertEq(uint256(vm.load(REGISTRY, sealSlot)), 1800000100);
+        bytes32 spentSlot = keccak256(abi.encode(r0, uint256(2)));
+        assertEq(spentSlot, 0xc4bc7b907e7ed6855a49b369134a4b597df24d1b9f1bd2fbac03f8cdfab7f8ab);
+        assertEq(uint256(vm.load(REGISTRY, spentSlot)), 1);
+    }
+
+    function _secret(bytes32 E, uint256 nonce) internal pure returns (bytes32) {
+        return keccak256(abi.encode(keccak256("PQRecoveryRegistry/secret/v1"), E, uint256(1), SIGNER, nonce));
+    }
+
+    function _pk() internal pure returns (bytes memory) {
+        return
+        hex"7e010d59ae9ff260600c293c9aa466167feed135baef8921d8e373aa84d12f10fa13dd6ad44b510c3be3d42f5bd3043d"
+        hex"5e4868f64bbf08708bcb28871dc737bc46a1fc84e11c1744ee06ab09913d808a8cdc911fdd4551b3df02224e0b63ad31"
+        hex"36757f215f49c7bf1fc8e35db200ec3ecd9b1587b9d71c1533f06e5d00e4b3c9684cd0f7ed1f22f401e7b60466808143"
+        hex"5cc6b47c5f7237797ea58066a70b97ddb1f596092ce8c6e14a568e4646ebb5694e7d11982b99304f4c53c350eeb22510"
+        hex"3021cadf102e75fc45043cc3dca6e4b48e7f4d6d558f17a907381efa73b0308cfa6e1cc8492bedecbfccf87ac64430ec"
+        hex"388ca1995f802cfeabad3995576115d0fc489091a704c1f822f60362adef1cf00c41de79d876a82dd509ce0727caedc6"
+        hex"685399d6fb0e04894b63fdbe762f7681863d62600b10111a04645ed66719873217132741669f2c0f3bd189eeb24d83f3"
+        hex"1da167a9ffa2e816ac4c29c7a30562ca569f9452c4e1dc9177cbe4cee82f8fa657b1143463e2efac8d52f00dbca16fbf"
+        hex"20f42cda2220e61a8a9e91d29d4325aa6c22bf5f27b25a2fe90f0e09acc0f6d19c58e53e7800fac79202ea6e9e03a6ae"
+        hex"6d03272049f1241cd27d5ada790998f3781efcfa1b17278325624d65d123e386a843aba5094c4fd4c869f55c46081382"
+        hex"1765c3c9f240f5a66abbe5d96873e490a34e67e2115fe367f97e500eb611147ebdb50af5ef098276cb47a1a30d39ea55"
+        hex"1cb60b5aaf17c6d4db815e9812e2b9cb06e2924e8d06b7d031556130d8150ea81ff0d0ffa3e5001f1ec0f75bbb317444"
+        hex"0be4ff8e702543804347c4ec7ee7044ccae879495d4d34d39c3d2f3d302e5ecf4f19ed6374227b05f83ddcccc94cb93b"
+        hex"ae80ea994b7eda3183d7c96f9b5411183ee1e6408e1ddb1553e27e9f240c0ba380c40502c58387da6e1d559157a41c6e"
+        hex"e542009eaf224b7c824cf8b566a6b4b158100c9bf0b98d327c50bace3b120a5f56a659fb9913365298a38ab8e0d531ca"
+        hex"901fac1dd9c9228e62b3363506042ce6fcb6ea934908b157f88242f423a4c62c8725b66f2882455d2bf14a18c6a89f67"
+        hex"a409f08e0a3af1c47bde1fdb923de840dee81ad62f451c83d66587731e445bf4be37c75aaafc00891c7035676bba2c9f"
+        hex"fc413e70de3ead68edf66211c528a75db2d66e3581630b1d07947ea9c7025242b715e789ccc71119bbbd2d2e5fcac054"
+        hex"a840fa8b17b04a20899c280c97a3bae3f9c8abd9546f58996645cd0f825ffed500afe4dac0d275b6656dac061ba53c84"
+        hex"9606a7680ea9ba67dc0259f78228ae8d983b3551c902a97f0fa81c3eaff7bf236eb515dab737678cb62b7b59db2f21c3"
+        hex"3cfc3720f6ada4a182354d616d1f8774b25e5cf46a4f280dc1fb4c40424f5055379da9e40478244d8aa379b85aa5f867"
+        hex"9332c59e1ffb0ef6efe3dbc239bbc0f4b6e8fe177f46a840a10eb5654a499c8bbb1ce6c38771330de3e77c8ee776ddfc"
+        hex"3baaa8c41fbfaa37960b6b6f520e0b1b03173c5395ca55a9d9f4c341b90a6d65bac6a2c14daf5bebf34e5c2f827984ba"
+        hex"329ea06b5d1cb6faacc33d5f465382f7fd68d5abbfd75b690de086622866dc9eba2351589944f92c552998a182241f85"
+        hex"77027e55ccc4ff4d42e25c677bf18451ebe1ab0750110e6c5fb9e5ef9b4485ddcc65ab0274db9d1fbc4122f1a054c67e"
+        hex"cf36fe69a737835c0c461799eeb7f1e7edb274cfd3bfbe2c4b632255eb2968a0af9b38431c64644011ab9ad888ea7703"
+        hex"b4403ae9803395bcd0b938bca05dcfb299305ec9551b36098adc00dd40769363fc4b20b4a71521a2fd2ae704f9c2ebd0"
+        hex"1a0f019cb75ec16c4831107e16300720";
+    }
+}
